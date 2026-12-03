@@ -35,3 +35,39 @@ def test_settled_windows_are_not_fetched_again_but_early_ones_are(tmp_path):
     # downloaded the day it ended: not settled, so fetched again
     conn.execute("UPDATE stg.api_raw SET fetched_at = ?", [datetime.combine(old.end, datetime.min.time())])
     assert old in pipeline.windows_to_fetch(conn, now)
+
+
+class FlakyDownloader:
+    """Fails the first window with a 410 and writes an empty file for the rest."""
+
+    def __init__(self, tmp_path):
+        self.tmp_path = tmp_path
+        self.calls = 0
+
+    def fetch(self, window):
+        import requests
+
+        self.calls += 1
+        if self.calls == 1:
+            raise requests.HTTPError("410 Client Error: Gone")
+        path = self.tmp_path / f"{window.source}-{window.start}.json"
+        path.write_text("{}")
+        return path
+
+
+def test_a_failed_window_is_skipped_and_fetched_again_next_run(tmp_path):
+    conn = make(tmp_path)
+    downloader = FlakyDownloader(tmp_path)
+    first = pipeline.windows_to_fetch(conn)[0]
+    assert pipeline.fetch(conn, downloader, limit=3) == 2
+    assert conn.execute("SELECT COUNT(*) FROM stg.api_raw").fetchone()[0] == 2
+    assert first in pipeline.windows_to_fetch(conn)
+
+
+def test_fetch_fails_when_every_window_fails(tmp_path):
+    import pytest
+
+    conn = make(tmp_path)
+    downloader = FlakyDownloader(tmp_path)
+    with pytest.raises(RuntimeError):
+        pipeline.fetch(conn, downloader, limit=1)
