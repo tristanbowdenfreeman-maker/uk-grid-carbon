@@ -4,6 +4,7 @@ import gzip
 from datetime import datetime, timedelta, timezone
 
 import duckdb
+import requests
 
 from grid_carbon.config import RAW_DIR
 from grid_carbon.sources import Downloader, Window, all_windows
@@ -36,8 +37,16 @@ def windows_to_fetch(conn: duckdb.DuckDBPyConnection, now: datetime | None = Non
 def fetch(conn: duckdb.DuckDBPyConnection, downloader: Downloader | None = None, limit: int | None = None) -> int:
     downloader = downloader or Downloader(cache=RAW_DIR)
     todo = windows_to_fetch(conn)[:limit]
+    failed = []
     for i, window in enumerate(todo, start=1):
-        path = downloader.fetch(window)
+        try:
+            path = downloader.fetch(window)
+        except requests.RequestException as error:
+            # One API having a bad morning shouldn't stop the rest of the refresh. The window isn't
+            # logged in stg.api_raw, so tomorrow's run asks for it again.
+            failed.append(window)
+            print(f"::warning::Skipped {window.source} {window.start} to {window.end}: {error}")
+            continue
         # loaded_at is cleared, so the loaders pick the window up again.
         conn.execute(
             "INSERT OR REPLACE INTO stg.api_raw VALUES (?, ?, ?, ?, ?, NULL)",
@@ -46,4 +55,6 @@ def fetch(conn: duckdb.DuckDBPyConnection, downloader: Downloader | None = None,
         )
         if i % 25 == 0 or i == len(todo):
             print(f"  {i:,} of {len(todo):,} windows downloaded")
-    return len(todo)
+    if todo and len(failed) == len(todo):
+        raise RuntimeError(f"Every one of the {len(todo):,} windows failed to download")
+    return len(todo) - len(failed)
